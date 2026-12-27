@@ -45,3 +45,5 @@ TIVO_SIMULATOR=../node-tivo/test/simulator.js python -m unittest discover -s tes
 ```
 
 CI runs both sets of tests. The simulator models channel changes and standby. It cannot confirm physical hardware behaviour.
+
+To download a tested wheel, run the **Test** workflow manually in GitHub Actions, or push a version tag starting with `v`. Download the **python-tivo-wheel** artifact after all Python versions pass. The workflow does not publish to PyPI.
