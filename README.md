@@ -1,6 +1,22 @@
 # python-tivo
 
+[![Test](https://github.com/mattjgalloway/python-tivo/actions/workflows/test.yml/badge.svg)](https://github.com/mattjgalloway/python-tivo/actions/workflows/test.yml) · [MIT license](LICENSE)
+
 Control a TiVo DVR over your local network from Python 3.10 or newer. The client uses only the Python standard library. Enable network remote control on the DVR, then run `python -m pip install .` in this repository.
+
+## Install from source
+
+The examples use the current checkout. Create an isolated environment so you can test it independently of any installed release.
+
+```sh
+git clone https://github.com/mattjgalloway/python-tivo.git
+cd python-tivo
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+```
+
+To try it without hardware, start the [node-tivo simulator](https://github.com/mattjgalloway/node-tivo#simulator) in another terminal and use `127.0.0.1` below. A fresh simulator starts on channel 101. Its playback controls only record commands.
 
 ## Connect
 
@@ -35,6 +51,10 @@ replies = dvr.sendCommands(["IRCODE PAUSE", SpecialCommand.WAIT(1), "IRCODE PLAY
 ```
 
 Within an async function use `await dvr.send_commands_async(["SETCH 101"])`. It offloads the same serialized batch to an asyncio worker thread. Cancelling the await does not stop a batch already in progress.
+
+## Troubleshooting
+
+If the connection is refused, check that network remote control is enabled, the host and TCP port are correct and no other client is holding the connection. For a slow device, increase `response_wait` before retrying a read. Verify the current state before repeating a power toggle. Keep the DVR port on a trusted LAN.
 
 ## Testing
 
