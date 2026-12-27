@@ -1,13 +1,30 @@
-"""
-python-tivo: A Python interface to the TiVo DVR set top box.
-"""
+"""Python interface to TiVo network remote control."""
 
-from .connection import TiVoConnection
+from .connection import TiVoConnection, TiVoError, TiVoSocketError
+from .const import (
+    ChannelSetFailureReason,
+    ChannelStatusReason,
+    IRCodeCommand,
+    KeyboardCommand,
+    ResponseType,
+    SpecialCommand,
+    TeleportType,
+)
+from .response import FullChannelName, IsChannelStatus, IsInvalidKey, Response
 
-from .connection import TiVoError
-from .connection import TiVoSocketError
-
-from .const import *
-from .response import *
-
-__all__ = ['TiVoConnection', 'TiVoError', 'TiVoSocketError']
+__all__ = [
+    "ChannelSetFailureReason",
+    "ChannelStatusReason",
+    "FullChannelName",
+    "IRCodeCommand",
+    "IsChannelStatus",
+    "IsInvalidKey",
+    "KeyboardCommand",
+    "Response",
+    "ResponseType",
+    "SpecialCommand",
+    "TeleportType",
+    "TiVoConnection",
+    "TiVoError",
+    "TiVoSocketError",
+]

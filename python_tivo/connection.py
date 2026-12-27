@@ -1,189 +1,171 @@
-import logging
+"""Synchronous and async access to the TiVo network remote protocol."""
+
+import asyncio
+import math
+import re
 import socket
-import select
 import threading
 import time
+from collections.abc import Iterable
 
-from . import const
-from . import response
+from .const import ResponseType
+from .response import FullChannelName, Response
+
 
 class TiVoError(Exception):
-  pass
+    """A TiVo operation failed."""
 
-class TiVoSocketError(Exception):
-  pass
 
-class ThreadedSocket(object):
-  def __init__(self, host, port):
-    self._host = host
-    self._port = port
-    self._data = b""
-    self._timeoutLock = threading.Lock()
-    self._timeout = None
-    self._connect()
+class TiVoSocketError(TiVoError):
+    """The TCP connection failed or returned an unreadable response."""
 
-  def send(self, data):
-    self._sock.sendall(data)
 
-  def wait(self, timeout = 0):
-    self._timeoutLock.acquire()
-    self._timeout = time.time() + timeout
-    self._timeoutLock.release()
-    self._recvThread.join()
-    return self._data
+def _duration(seconds: float) -> float:
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Expected a finite, non-negative duration")
+    return seconds
 
-  def _connect(self):
-    self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    self._sock.settimeout(10)
-    self._sock.connect((self._host, self._port))
-    self._sock.setblocking(0)
-    self._recvThread = threading.Thread(target = self._receive)
-    self._recvThread.start()
 
-  def _receive(self):
-    while True:
-      try:
-        self._timeoutLock.acquire()
-        timeout = self._timeout
-        self._timeoutLock.release()
-        if timeout and time.time() >= timeout:
-          raise TimeoutError()
+def _prepare(command: str) -> bytes | float:
+    if not command.strip() or "\r" in command or "\n" in command:
+        raise ValueError("Expected a single command without line breaks")
+    if command.startswith("WAIT "):
+        return _duration(float(command[5:]))
+    return (command + "\r").encode("utf-8")
 
-        ready = select.select([self._sock], [], [], 0.5)
-        if ready[0]:
-          data = self._sock.recv(4096)
-          self._data += data
-      except:
-        self._sock.close()
-        return False
 
-class TiVoConnection(object):
-  def __init__(self, host, port):
-    self._host = host
-    self._port = port
-    self._sendCommandsLock = threading.Lock()
+class TiVoConnection:
+    """One serialized command queue per device, one TCP connection per batch."""
 
-  def sendCommands(self, commands):
-    try:
-      self._sendCommandsLock.acquire()
+    def __init__(
+        self,
+        host: str,
+        port: int = 31339,
+        *,
+        timeout: float = 10,
+        response_wait: float = 1,
+        command_delay: float = 0.1,
+    ) -> None:
+        self._host = host
+        self._port = port
+        self._timeout = _duration(timeout)
+        self._response_wait = _duration(response_wait)
+        if not self._timeout or not self._response_wait:
+            raise ValueError("Connection timeout and response window must be positive")
+        self._command_delay = _duration(command_delay)
+        self._lock = threading.RLock()
 
-      sock = ThreadedSocket(self._host, self._port)
-
-      if len(commands) > 0:
-        # Leave some time to receive the first message before sending anything
-        time.sleep(0.1)
-
-        for command in commands:
-          if command.startswith("WAIT "):
+    def sendCommands(self, commands: Iterable[str]) -> list[Response]:
+        """Validate the entire batch, send in order, then read complete replies."""
+        if isinstance(commands, str):
+            raise TypeError("Expected an iterable of commands, not a single string")
+        batch = [_prepare(command) for command in commands]
+        with self._lock:
             try:
-              timeToSleep = float(command[5:])
-              time.sleep(timeToSleep)
-            except ValueError:
-              pass
-          else:
-            fullCommand = command + "\r"
-            sock.send(fullCommand.encode("utf-8"))
-            time.sleep(0.1)
+                with socket.create_connection((self._host, self._port), self._timeout) as sock:
+                    if batch:
+                        time.sleep(self._command_delay)
+                    for item in batch:
+                        if isinstance(item, float):
+                            time.sleep(item)
+                        else:
+                            sock.sendall(item)
+                            time.sleep(self._command_delay)
+                    return self._read(sock)
+            except (OSError, UnicodeDecodeError) as error:
+                raise TiVoSocketError(
+                    f"TiVo connection failed on {self._host}:{self._port}"
+                ) from error
 
-      allData = sock.wait(1.0)
-  
-      if len(allData) == 0:
-        return []
+    async def send_commands_async(self, commands: Iterable[str]) -> list[Response]:
+        """Run a batch off the event loop, sharing the synchronous client's lock."""
+        return await asyncio.to_thread(self.sendCommands, commands)
 
-      allData = allData.decode("utf-8")
-      allResponses = allData.split("\r")
-      allResponses = filter(None, allResponses)
-      parsedResponses = list(map(self._parseResponse, allResponses))
-      return parsedResponses
-    except:
-      raise TiVoSocketError()
-    finally:
-      self._sendCommandsLock.release()
+    def _read(self, sock: socket.socket) -> list[Response]:
+        # A stream of unsolicited events must not extend the response window.
+        deadline = time.monotonic() + self._response_wait
+        data = bytearray()
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.settimeout(remaining)
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
+                break
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 1024 * 1024:
+                raise TiVoSocketError("Response exceeded 1 MiB")
+        # Discard partial final frames, even if the peer closed mid-character.
+        return [
+            self._parseResponse(frame.decode("utf-8"))
+            for raw in data.split(b"\r")[:-1]
+            if (frame := raw.lstrip(b"\n")).strip()
+        ]
 
-  @staticmethod
-  def _readFromSocket(sock, timeout):
-    allData = b""
-    begin = time.time()
-    while True and time.time() - begin < timeout:
-      ready = select.select([sock], [], [], timeout)
-      print("Ready {}".format(ready))
-      if ready[0]:
-        data = sock.recv(4096)
-        allData += data
-      else:
-        break
-    return allData
+    def fetchOnState(self) -> bool:
+        replies = self.sendCommands([])
+        if not replies:
+            return False
+        if any(reply.get("channel") for reply in replies):
+            return True
+        raise TiVoError("Unexpected response when reading power state")
 
-  def fetchOnState(self):
-    responses = self.sendCommands([])
-    return len(responses) > 0
+    def setOnState(self, state: bool) -> None:
+        """Toggle once if needed. Never retry a potentially successful toggle."""
+        with self._lock:
+            if self.fetchOnState() == state:
+                return
+            self.sendCommands(["IRCODE STANDBY"])
+            if self.fetchOnState() != state:
+                raise TiVoError("Power change was not confirmed")
 
-  def setOnState(self, state):
-    on = self.fetchOnState()
-    if on == state:
-      return
+    def fetchCurrentChannel(self) -> str | None:
+        for reply in reversed(self.sendCommands([])):
+            channel = FullChannelName(reply)
+            if channel:
+                return channel
+        return None
 
-    commands = None
-    if state:
-      commands = ["IRCODE STANDBY"]
-    else:
-      commands = ["IRCODE STANDBY", const.SpecialCommand.WAIT(0.5), "IRCODE STANDBY"]
+    def _tune(self, command: str, channel: str | int) -> bool:
+        match = re.fullmatch(r"([0-9]{1,5})(?:[- ]([0-9]{1,5}))?", str(channel))
+        if not match:
+            raise ValueError("Expected a numeric channel or channel-subchannel")
+        major, minor = match.groups()
+        target = f"{major} {minor}" if minor else major
+        replies = self.sendCommands([f"{command} {target}"])
+        if not replies or not replies[-1].get("channel"):
+            return False
+        last = replies[-1]
+        if last["channel"].zfill(5) != major.zfill(5):
+            return False
+        sub = last.get("subChannel")
+        return minor is None or (sub is not None and sub.zfill(5) == minor.zfill(5))
 
-    self.sendCommands(commands)
+    def setChannel(self, channel: str | int) -> bool:
+        return self._tune("SETCH", channel)
 
-  def fetchCurrentChannel(self):
-    responses = self.sendCommands([])
-    if len(responses) == 0:
-      return None
+    def forceChannel(self, channel: str | int) -> bool:
+        return self._tune("FORCECH", channel)
 
-    lastResponse = responses[0]
-    return response.FullChannelName(lastResponse)
+    def sendIRCode(self, code: str) -> list[Response]:
+        return self.sendCommands(["IRCODE " + code])
 
-  def setChannel(self, channel):
-    responses = self.sendCommands(["SETCH " + channel])
-    if len(responses) == 0:
-      return False
+    def sendKeyboard(self, code: str) -> list[Response]:
+        return self.sendCommands(["KEYBOARD " + code])
 
-    lastResponse = responses[-1]
-    if not response.IsChannelStatus(lastResponse):
-      return False
+    def sendTeleport(self, code: str) -> list[Response]:
+        return self.sendCommands(["TELEPORT " + code])
 
-    return lastResponse["channel"] == channel.zfill(4)
-
-  def forceChannel(self, channel):
-    responses = self.sendCommands(["FORCECH " + channel])
-    if len(responses) == 0:
-      return False
-
-    lastResponse = responses[-1]
-    if not response.IsChannelStatus(lastResponse):
-      return False
-
-    return lastResponse["channel"] == channel.zfill(4)
-
-  def sendIRCode(self, code):
-    return self.sendCommands(["IRCODE " + code])
-
-  def sendKeyboard(self, code):
-    return self.sendCommands(["KEYBOARD " + code])
-
-  def sendTeleport(self, code):
-    return self.sendCommands(["TELEPORT " + code])
-
-  @staticmethod
-  def _parseResponse(message):
-    split = message.split(" ")
-    type = split[0]
-    response = {
-      "raw": message,
-      "type": type
-    }
-    
-    if type == const.ResponseType.CH_STATUS:
-      response["channel"] = split[1]
-      response["reason"] = split[-1]
-      response["subChannel"] = split[2] if len(split) == 4 else None
-    elif type == const.ResponseType.CH_FAILED:
-      response["reason"] = split[1]
-
-    return response
+    @staticmethod
+    def _parseResponse(message: str) -> Response:
+        fields = message.split()
+        kind = fields[0] if fields else ""
+        reply: Response = {"raw": message, "type": kind}
+        if kind == ResponseType.CH_STATUS and len(fields) >= 3:
+            reply["channel"] = fields[1]
+            reply["reason"] = fields[-1]
+            reply["subChannel"] = fields[2] if len(fields) == 4 else None
+        elif kind == ResponseType.CH_FAILED and len(fields) >= 2:
+            reply["reason"] = fields[1]
+        return reply
