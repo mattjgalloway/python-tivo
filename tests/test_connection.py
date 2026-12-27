@@ -50,7 +50,7 @@ class ConnectionTests(unittest.TestCase):
 
     def test_force_rejected(self):
         def respond(sock):
-            self.assertEqual(sock.recv(100), b"FORCECH 202\r")
+            self.assertEqual(sock.makefile("rb").read(12), b"FORCECH 202\r")
             sock.sendall(b"CH_FAILED NO_LIVE\r")
 
         self.assertFalse(self.box(respond).forceChannel("202"))
@@ -64,7 +64,7 @@ class ConnectionTests(unittest.TestCase):
 
     def test_async_and_local_wait(self):
         def respond(sock):
-            self.assertEqual(sock.recv(100), b"IRCODE PLAY\r")
+            self.assertEqual(sock.makefile("rb").read(12), b"IRCODE PLAY\r")
             sock.sendall(b"INVALID_KEY\r")
 
         replies = asyncio.run(self.box(respond).send_commands_async(["WAIT 0", "IRCODE PLAY"]))
@@ -87,3 +87,44 @@ class ConnectionTests(unittest.TestCase):
         with patch.object(box, "sendCommands", return_value=[]) as send:
             box.setOnState(False)
             send.assert_called_once_with([])
+
+    def test_silent_connected_device(self):
+        # The server stays open until our client's deadline closes the socket.
+        box = self.box(lambda sock: self.assertEqual(sock.recv(1), b""))
+        self.assertFalse(box.fetchOnState())
+
+    def test_wait_rejected_before_sending_any_commands(self):
+        for delay in ["NaN", "-1", "inf", "oops"]:
+            with self.subTest(delay=delay), self.assertRaises(ValueError):
+                TiVoConnection("127.0.0.1").sendCommands(["SETCH 202", f"WAIT {delay}"])
+
+    def test_channel_confirmation_including_subchannel(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(box, "sendCommands") as send:
+            send.return_value = [box._parseResponse("CH_STATUS 007 2 LOCAL")]
+            self.assertTrue(box.setChannel("7-2"))
+            send.assert_called_once_with(["SETCH 7 2"])
+            self.assertFalse(box.setChannel("7-3"))
+
+    def test_key_helpers(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(box, "sendCommands") as send:
+            box.sendIRCode("PLAY")
+            send.assert_called_with(["IRCODE PLAY"])
+            box.sendKeyboard("KBDENTER")
+            send.assert_called_with(["KEYBOARD KBDENTER"])
+            box.sendTeleport("GUIDE")
+            send.assert_called_with(["TELEPORT GUIDE"])
+
+    def test_standby_toggles_once_and_verifies(self):
+        box = TiVoConnection("127.0.0.1")
+        status = box._parseResponse("CH_STATUS 101 LOCAL")
+        with patch.object(box, "sendCommands", side_effect=[[status], [], []]) as send:
+            box.setOnState(False)
+            self.assertEqual([item.args[0] for item in send.call_args_list],
+                             [[], ["IRCODE STANDBY"], []])
+
+    def test_invalid_duration(self):
+        for settings in [{"timeout": 0}, {"response_wait": -1}, {"command_delay": float("nan")}]:
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                TiVoConnection("127.0.0.1", **settings)
