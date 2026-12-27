@@ -25,7 +25,7 @@ jobs:
           ref: 984b45e4379240603e644116afc92c98f9cb319b
           path: simulator
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - uses: actions/setup-python@v6
