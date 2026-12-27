@@ -1,0 +1,89 @@
+import asyncio
+import socket
+import threading
+import unittest
+from unittest.mock import patch
+
+from python_tivo import TiVoConnection, TiVoSocketError
+
+
+class ConnectionTests(unittest.TestCase):
+    def box(self, respond):
+        server = socket.create_server(("127.0.0.1", 0))
+        server.settimeout(3)
+        errors = []
+
+        def run():
+            try:
+                with server.accept()[0] as client:
+                    client.settimeout(2)
+                    respond(client)
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+
+        def cleanup():
+            thread.join(4)
+            server.close()
+            self.assertFalse(thread.is_alive())
+            if errors:
+                raise errors[0]
+
+        self.addCleanup(cleanup)
+        return TiVoConnection(*server.getsockname(), response_wait=0.2, command_delay=0.01)
+
+    def test_split_frames_and_last_channel(self):
+        def respond(sock):
+            sock.sendall(b"CH_STATUS 0001 LOCAL\r\nCH_STA")
+            sock.sendall(b"TUS 0101 2 REMOTE\r")
+
+        self.assertEqual(self.box(respond).fetchCurrentChannel(), "0101-2")
+
+    def test_tune(self):
+        def respond(sock):
+            self.assertEqual(sock.makefile("rb").read(10), b"SETCH 101\r")
+            sock.sendall(b"CH_STATUS 0101 REMOTE\r")
+
+        self.assertTrue(self.box(respond).setChannel("101"))
+
+    def test_force_rejected(self):
+        def respond(sock):
+            self.assertEqual(sock.recv(100), b"FORCECH 202\r")
+            sock.sendall(b"CH_FAILED NO_LIVE\r")
+
+        self.assertFalse(self.box(respond).forceChannel("202"))
+
+    def test_empty_eof(self):
+        self.assertFalse(self.box(lambda sock: None).fetchOnState())
+
+    def test_invalid_and_incomplete_frames(self):
+        box = self.box(lambda s: s.sendall(b"CH_STATUS\rOTHER\rCH_STA"))
+        self.assertEqual([r["raw"] for r in box.sendCommands([])], ["CH_STATUS", "OTHER"])
+
+    def test_async_and_local_wait(self):
+        def respond(sock):
+            self.assertEqual(sock.recv(100), b"IRCODE PLAY\r")
+            sock.sendall(b"INVALID_KEY\r")
+
+        replies = asyncio.run(self.box(respond).send_commands_async(["WAIT 0", "IRCODE PLAY"]))
+        self.assertEqual(replies[0]["type"], "INVALID_KEY")
+
+    def test_transport_failure_preserves_cause_and_releases_lock(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError):
+            for _ in range(2):
+                with self.assertRaises(TiVoSocketError) as error:
+                    box.fetchOnState()
+                self.assertIsInstance(error.exception.__cause__, ConnectionRefusedError)
+
+    def test_reject_line_breaks(self):
+        with self.assertRaises(ValueError):
+            TiVoConnection("127.0.0.1").setChannel("1\rIRCODE PLAY")
+
+    def test_power_change_is_idempotent(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(box, "sendCommands", return_value=[]) as send:
+            box.setOnState(False)
+            send.assert_called_once_with([])
