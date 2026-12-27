@@ -16,10 +16,10 @@ jobs:
       matrix:
         python: ["3.10", "3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           repository: mattjgalloway/node-tivo
           ref: 984b45e4379240603e644116afc92c98f9cb319b
