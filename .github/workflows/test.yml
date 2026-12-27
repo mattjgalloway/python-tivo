@@ -43,7 +43,7 @@ jobs:
           python -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v
       - name: Save the tested universal wheel
         if: matrix.python == '3.12' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: python-tivo-wheel
           path: dist/*.whl
