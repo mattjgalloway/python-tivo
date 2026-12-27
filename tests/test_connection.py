@@ -1,37 +1,27 @@
 import asyncio
 import socket
-import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-from python_tivo import TiVoConnection, TiVoSocketError
+from python_tivo import TiVoConnection, TiVoError, TiVoSocketError
 
 
 class ConnectionTests(unittest.TestCase):
     def box(self, respond):
         server = socket.create_server(("127.0.0.1", 0))
         server.settimeout(3)
-        errors = []
+        self.addCleanup(server.close)
 
         def run():
-            try:
-                with server.accept()[0] as client:
-                    client.settimeout(2)
-                    respond(client)
-            except Exception as error:
-                errors.append(error)
+            with server.accept()[0] as client:
+                client.settimeout(2)
+                respond(client)
 
-        thread = threading.Thread(target=run)
-        thread.start()
-
-        def cleanup():
-            thread.join(4)
-            server.close()
-            self.assertFalse(thread.is_alive())
-            if errors:
-                raise errors[0]
-
-        self.addCleanup(cleanup)
+        pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        future = pool.submit(run)
+        self.addCleanup(future.result, timeout=4)
         return TiVoConnection(*server.getsockname(), response_wait=0.2, command_delay=0.01)
 
     def test_split_frames_and_last_channel(self):
@@ -121,10 +111,45 @@ class ConnectionTests(unittest.TestCase):
         status = box._parseResponse("CH_STATUS 101 LOCAL")
         with patch.object(box, "sendCommands", side_effect=[[status], [], []]) as send:
             box.setOnState(False)
-            self.assertEqual([item.args[0] for item in send.call_args_list],
-                             [[], ["IRCODE STANDBY"], []])
+            self.assertEqual(
+                [item.args[0] for item in send.call_args_list], [[], ["IRCODE STANDBY"], []]
+            )
 
     def test_invalid_duration(self):
-        for settings in [{"timeout": 0}, {"response_wait": -1}, {"command_delay": float("nan")}]:
+        for settings in [
+            {"timeout": 0},
+            {"response_wait": -1},
+            {"response_wait": 0},
+            {"command_delay": float("nan")},
+        ]:
             with self.subTest(settings=settings), self.assertRaises(ValueError):
                 TiVoConnection("127.0.0.1", **settings)
+
+    def test_unexpected_reply_does_not_trigger_standby(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(box, "sendCommands", return_value=[box._parseResponse("OTHER")]) as send:
+            with self.assertRaises(TiVoError):
+                box.setOnState(False)
+            send.assert_called_once_with([])
+
+    def test_unconfirmed_power_change_is_not_replayed(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(box, "sendCommands", return_value=[]) as send:
+            with self.assertRaises(TiVoError):
+                box.setOnState(True)
+            self.assertEqual(
+                [item.args[0] for item in send.call_args_list], [[], ["IRCODE STANDBY"], []]
+            )
+
+    def test_invalid_utf8_is_a_transport_error(self):
+        box = self.box(lambda sock: sock.sendall(b"\xff\r"))
+        with self.assertRaises(TiVoSocketError) as error:
+            box.sendCommands([])
+        self.assertIsInstance(error.exception.__cause__, UnicodeDecodeError)
+
+    def test_missing_subchannel_never_confirms_zero(self):
+        box = TiVoConnection("127.0.0.1")
+        with patch.object(
+            box, "sendCommands", return_value=[box._parseResponse("CH_STATUS 7 LOCAL")]
+        ):
+            self.assertFalse(box.setChannel("7-0"))
