@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python_tivo"
+version = "0.0.1"
+description = "Python module for controlling a TiVo DVR"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{name = "mattjgalloway", email = "matt@galloway.me.uk"}]
+keywords = ["tivo"]
+
+[project.urls]
+Repository = "https://github.com/mattjgalloway/python-tivo"
+
+[tool.setuptools]
+packages = ["python_tivo"]
+
+[tool.setuptools.package-data]
+python_tivo = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
